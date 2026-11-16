@@ -1,23 +1,23 @@
 ---
-# Releases the manifests, pins the Deployment to the image this build produced,
-# and rolls back automatically if the new version never becomes healthy.
+# Releases the manifests into one namespace, pins the Deployment to the image this
+# build produced, sets the environment-specific ingress host, and rolls back
+# automatically if the new version never becomes healthy.
 #
-# The rollback is the point: a release that fails health checks should leave the
-# previous version serving traffic, not leave the namespace degraded while
-# somebody reads logs.
-#
-# Overridden by the Jenkinsfile:
-#   ansible-playbook ansible/deploy.yml -e image=$IMAGE -e image_tag=$TAG -e namespace=$NAMESPACE
+# The same playbook serves both environments; only the variables differ:
+#   staging    -e namespace=drydock-staging -e ingress_host=staging.drydock.local
+#   production -e namespace=drydock-prod    -e ingress_host=drydock.local
 - name: Release the app into Kubernetes
   hosts: localhost
   connection: local
   gather_facts: false
 
   vars:
-    namespace: drydock
+    namespace: drydock-staging
     app_name: drydock
     image: sanchari8/drydock
     image_tag: latest
+    ingress_host: drydock.local
+    environment_name: staging
     kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/config"
     manifest_dir: "{{ playbook_dir }}/../k8s"
 
@@ -31,16 +31,45 @@
           kind: Namespace
           metadata:
             name: "{{ namespace }}"
+            labels:
+              environment: "{{ environment_name }}"
+              "app.kubernetes.io/part-of": "{{ app_name }}"
 
-    - name: Apply the Service and Ingress
+    - name: Apply the Service
       kubernetes.core.k8s:
         kubeconfig: "{{ kubeconfig }}"
         state: present
         namespace: "{{ namespace }}"
-        src: "{{ manifest_dir }}/{{ item }}"
-      loop:
-        - service.yaml
-        - ingress.yaml
+        src: "{{ manifest_dir }}/service.yaml"
+
+    - name: Apply the Ingress
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        namespace: "{{ namespace }}"
+        src: "{{ manifest_dir }}/ingress.yaml"
+
+    - name: Point the Ingress at this environment's host
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: patched
+        api_version: networking.k8s.io/v1
+        kind: Ingress
+        namespace: "{{ namespace }}"
+        name: "{{ app_name }}"
+        definition:
+          spec:
+            rules:
+              - host: "{{ ingress_host }}"
+                http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: "{{ app_name }}"
+                          port:
+                            number: 80
 
     - name: Apply the Deployment
       kubernetes.core.k8s:
@@ -53,7 +82,7 @@
     # handled here rather than left half-applied for a human to notice.
     - name: Release the new version
       block:
-        - name: Pin the Deployment to the image this build produced
+        - name: Pin the Deployment to this build's image and environment
           kubernetes.core.k8s:
             kubeconfig: "{{ kubeconfig }}"
             state: patched
@@ -71,6 +100,8 @@
                         env:
                           - name: APP_VERSION
                             value: "{{ image_tag }}"
+                          - name: ENVIRONMENT
+                            value: "{{ environment_name }}"
 
         - name: Wait for the rollout to become ready
           kubernetes.core.k8s_info:
@@ -87,7 +118,7 @@
           retries: 24
           delay: 5
 
-        - name: Confirm the cluster is running the image this build produced
+        - name: Confirm the cluster runs the image this build produced
           ansible.builtin.command:
             cmd: >-
               kubectl -n {{ namespace }} get deployment {{ app_name }}
@@ -117,7 +148,7 @@
         - name: Fail the play so the pipeline reports what happened
           ansible.builtin.fail:
             msg: >-
-              {{ image }}:{{ image_tag }} never became healthy.
+              {{ image }}:{{ image_tag }} never became healthy in {{ namespace }}.
               {{ 'Rolled back to the previous revision; the earlier version is serving traffic again.'
                  if rollback.rc == 0
                  else 'No previous revision existed, so nothing could be rolled back - the namespace needs a human.' }}
@@ -134,7 +165,7 @@
     - name: Report what was released
       ansible.builtin.debug:
         msg:
-          - "Namespace : {{ namespace }}"
-          - "Image     : {{ image }}:{{ image_tag }}"
-          - "Pods      : {{ pods.resources | map(attribute='metadata.name') | list }}"
-          - "URL       : http://localhost:8081"
+          - "Environment: {{ environment_name }} ({{ namespace }})"
+          - "Image      : {{ image }}:{{ image_tag }}"
+          - "Pods       : {{ pods.resources | map(attribute='metadata.name') | list }}"
+          - "URL        : http://{{ ingress_host }}:8081"

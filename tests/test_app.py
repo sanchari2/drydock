@@ -47,8 +47,20 @@ def test_readyz_reports_the_version(client):
 
 def test_api_info_shape(client):
     payload = client.get("/api/info").get_json()
-    assert set(payload) == {"app", "version", "pod", "started_at", "uptime", "requests"}
+    assert set(payload) == {
+        "app",
+        "version",
+        "pod",
+        "environment",
+        "started_at",
+        "uptime",
+        "requests",
+    }
     assert payload["app"] == application.APP_NAME
+
+
+def test_environment_defaults_to_local(client):
+    assert client.get("/api/info").get_json()["environment"] == "local"
 
 
 def test_unknown_path_is_404(client):

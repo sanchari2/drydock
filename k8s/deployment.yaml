@@ -45,6 +45,10 @@ spec:
               value: drydock
             - name: APP_VERSION
               value: latest
+            # Ansible patches this per namespace, so staging and production are
+            # visibly different on the page instead of just in a namespace name.
+            - name: ENVIRONMENT
+              value: local
             - name: POD_NAME
               valueFrom:
                 fieldRef:

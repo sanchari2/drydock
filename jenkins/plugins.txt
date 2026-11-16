@@ -3,6 +3,7 @@ configuration-as-code
 credentials-binding
 docker-workflow
 git
+junit
 kubernetes-cli
 pipeline-stage-view
 timestamper

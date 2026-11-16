@@ -27,12 +27,16 @@ jobs:
       - name: Install
         run: pip install -r requirements-dev.txt
 
-      - name: Test
+      - name: Lint
+        run: |
+          flake8 app.py tests
+          yamllint -c .yamllint.yml k8s/ ansible/ .github/
+
+      - name: Test with the coverage gate
         run: python -m pytest -q
 
       - name: Check the manifests parse
         run: |
-          pip install --quiet pyyaml
           python - <<'PY'
           import pathlib, yaml
           for path in sorted(pathlib.Path("k8s").glob("*.yaml")):

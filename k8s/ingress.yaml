@@ -12,9 +12,11 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    # No host on purpose: a catch-all rule matches whatever Host header the
-    # browser sends, which avoids "why does localhost:8081 404?" on day one.
-    - http:
+    # The host is overwritten per environment by ansible/deploy.yml:
+    # staging.drydock.local for staging, drydock.local for production. Both
+    # resolve to 127.0.0.1 via /etc/hosts, and Traefik routes on the Host header.
+    - host: drydock.local
+      http:
         paths:
           - path: /
             pathType: Prefix

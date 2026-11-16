@@ -22,6 +22,7 @@ Built with **Jenkins, Terraform, Ansible, Docker and k3d**. Runs on Windows 11 w
   - [4. Kubernetes Cluster (k3d)](#4-kubernetes-cluster-k3d)
   - [5. Jenkins ↔ Kubernetes Integration](#5-jenkins--kubernetes-integration)
 - [The CI/CD Pipeline](#-the-cicd-pipeline)
+- [Environments](#-environments)
 - [Running the Pipeline](#-running-the-pipeline)
 - [Accessing the App](#-accessing-the-app)
 - [Tests](#-tests)
@@ -60,15 +61,20 @@ pytest and kubeconform run in a venv (fails fast, before any image exists)
           ↓
 Docker image built and tagged with the build number
           ↓
-Image pushed to Docker Hub
+Image scanned (Trivy gate) and pushed to Docker Hub with an SBOM
           ↓
-Terraform creates the target namespace
+Terraform creates the staging namespace
           ↓
-Ansible applies the manifests and pins the Deployment to that build tag
+Ansible applies the manifests, pins the Deployment to that build tag,
+waits for health, and rolls back if it never becomes ready
           ↓
-App runs on a k3d Kubernetes cluster
+Staging verified: live image and /api/info must report this build
           ↓
-Accessible at http://localhost:8081
+Human approval (Jenkins input step)
+          ↓
+The same image is promoted to the production namespace
+          ↓
+http://staging.drydock.local:8081  ·  http://drydock.local:8081
 ```
 
 Every step runs locally — no cloud costs, no external dependencies beyond Docker Hub.
@@ -92,7 +98,8 @@ Every step runs locally — no cloud costs, no external dependencies beyond Dock
 │  │          ▼                          ▼                   │ │
 │  │   ┌──────────────────────────────────────────────┐     │ │
 │  │   │         Jenkins (Docker container)           │     │ │
-│  │   │  • Docker CLI  • kubectl  • Terraform  • Ansible │ │ │
+│  │   │  • Docker CLI • kubectl • Terraform • Ansible  │ │ │
+│  │   │  • Trivy • hadolint • kubeconform • Python     │ │ │
 │  │   └──────────────────────────────────────────────┘     │ │
 │  │                          │                              │ │
 │  │                          ▼                              │ │
@@ -120,6 +127,12 @@ Every step runs locally — no cloud costs, no external dependencies beyond Dock
 | **kubectl** | Kubernetes CLI | Inside Jenkins |
 | **Terraform** | Infrastructure as Code | Inside Jenkins |
 | **Ansible** | Configuration management | Inside Jenkins |
+| **Trivy** | Image CVE gate, SBOM, secret scan | Inside Jenkins |
+| **hadolint** | Dockerfile lint | Inside Jenkins |
+| **flake8 / yamllint** | Python and YAML lint | Inside Jenkins |
+| **pip-audit** | Dependency vulnerability audit | Inside Jenkins |
+| **kubeconform** | Manifest schema validation | Inside Jenkins |
+| **pytest + coverage** | Unit tests, 80% gate | Inside Jenkins |
 | **Docker Hub** | Container registry | Cloud |
 | **GitHub** | Source control + webhooks | Cloud |
 
@@ -147,10 +160,12 @@ drydock/
 │   ├── deploy.yml              # Applies manifests, pins the build's image tag
 │   └── requirements.yml        # kubernetes.core collection
 ├── jenkins/
-│   ├── Dockerfile              # Jenkins + docker CLI, kubectl, terraform, ansible
+│   ├── Dockerfile              # Jenkins + docker, kubectl, terraform, ansible, trivy, hadolint
 │   └── plugins.txt             # Plugins installed at image build time
 ├── tests/
 │   └── test_app.py             # pytest suite run by the pipeline
+├── .yamllint.yml               # Lint config the pipeline uses
+├── pytest.ini                  # Coverage gate (80%) for local and CI runs
 ├── .gitignore
 ├── .dockerignore
 ├── LICENSE
@@ -211,7 +226,7 @@ docker ps
 
 ### 3. Jenkins (Custom Docker Image)
 
-Jenkins needs Docker CLI, kubectl, Terraform, and Ansible inside its container. We build a custom image.
+Jenkins needs Docker CLI, kubectl, Terraform, Ansible and the scanners (Trivy, hadolint, kubeconform) inside its container. We build a custom image.
 
 The image is in the repo at `jenkins/Dockerfile` — pinned kubectl, Terraform and Ansible versions, plus `jenkins/plugins.txt` so the plugin set is reproducible instead of clicked through by hand. Build and run:
 
@@ -266,7 +281,7 @@ rm kubectl
 Create the cluster:
 
 ```bash
-k3d cluster create mycluster \
+k3d cluster create drydock \
   --api-port 127.0.0.1:6445 \
   --port "8081:80@loadbalancer"
 ```
@@ -277,7 +292,7 @@ Verify:
 kubectl get nodes
 ```
 
-You should see `k3d-mycluster-server-0` in `Ready` state.
+You should see `k3d-drydock-server-0` in `Ready` state.
 
 ### 5. Jenkins ↔ Kubernetes Integration
 
@@ -285,10 +300,10 @@ Because the kubeconfig uses `host.docker.internal` (which resolves differently i
 
 ```bash
 sudo sh -c 'echo "127.0.0.1 host.docker.internal" >> /etc/hosts'
-kubectl config set-cluster k3d-mycluster --server=https://host.docker.internal:46441
+kubectl config set-cluster k3d-drydock --server=https://host.docker.internal:46441
 ```
 
-> Replace `46441` with the port from `docker port k3d-mycluster-serverlb` — it's the `->6443/tcp` mapping.
+> Replace `46441` with the port from `docker port k3d-drydock-serverlb` — it's the `->6443/tcp` mapping.
 
 Restart Jenkins with the kubeconfig mounted:
 
@@ -321,53 +336,79 @@ docker exec -it jenkins kubectl get nodes
 
 ## 🔄 The CI/CD Pipeline
 
-The `Jenkinsfile` defines seven stages:
+Eleven stages, four of which run in parallel. Nothing is published before the
+quality gates pass, and nothing is deployed that has not been scanned.
 
-| Stage | What It Does |
-|-------|--------------|
-| **Checkout** | Jenkins pulls the latest code from GitHub |
-| **Test** | Creates a venv in the workspace, runs `pytest`, then validates every manifest with `kubeconform` — a failure here stops the build before an image exists |
-| **Build Docker Image** | Builds `sanchari8/drydock:<build-number>` and `:latest` |
-| **Push to Docker Hub** | Authenticates with stored credentials and pushes both tags |
-| **Terraform Init & Apply** | Creates the `drydock` namespace |
-| **Ansible Deploy** | Applies the manifests, pins the Deployment to this build's tag, waits for health, and **rolls back automatically** if it never becomes ready |
-| **Verify Deployment** | Asserts the cluster's image is this build's tag and that `/api/info` serves the same version, then dumps pods, service and ingress |
+| Stage | Gate | What it does |
+|-------|------|--------------|
+| **Checkout** | — | Records the commit SHA, sets the build description |
+| **Prepare** | — | Creates one venv with the CI toolchain, reused by every gate |
+| **Quality Gates** (parallel, fail-fast) | **blocking** | Six gates run at once — see below |
+| **Build Image** | — | Builds `sanchari8/drydock:<build-number>`, immutable tag |
+| **Scan Image** | **blocking** | Trivy: fails on a fixable HIGH/CRITICAL; emits a CycloneDX SBOM |
+| **Publish Image** | — | Pushes the tag, records the image digest as an artefact |
+| **Deploy Staging** | — | Terraform the namespace, Ansible applies and health-gates |
+| **Verify Staging** | **blocking** | Asserts the live image equals `$IMAGE:$TAG` and `/api/info` reports the build |
+| **Approve Production** | **manual** | `input` step: a human promotes the same artefact |
+| **Deploy Production** | — | Same playbook, production namespace and host |
+| **Verify Production** | **blocking** | Same assertions, plus `environment == production` |
 
-Two design decisions carry most of the practical value here. First, the manifests
-say `:latest`, but Ansible patches the Deployment to `:<build-number>` immediately
-after applying them — so the cluster runs the image this build produced, and the
-page reports which one it is. Second, the last stage does not trust that: it
-compares the live image string against `$IMAGE:$TAG` and calls `/api/info` to
-confirm the running version, failing the build if either disagrees. A pipeline
-that goes green without checking is a pipeline that lies.
+The six parallel gates:
+
+| Gate | Tool | Fails the build when |
+|------|------|----------------------|
+| Lint Python | `flake8` | Any style or unused-import error |
+| Lint YAML and Dockerfiles | `yamllint`, `hadolint` | Malformed YAML, unpinned packages, root user, shell-form `CMD` |
+| Validate Manifests | `kubeconform` | A manifest does not match the real API schema |
+| Unit Tests | `pytest` + coverage | A test fails, or coverage drops below 80% |
+| Secret Scan | `trivy fs --scanners secret` | A credential-looking string is committed |
+| Dependency Audit | `pip-audit` | A runtime dependency has a known CVE |
+
+Two decisions carry most of the practical value. The image is built **once** and
+promoted, never rebuilt per environment, so what was tested is what ships. And
+the last stage does not trust the pipeline: it compares the live image string
+against `$IMAGE:$TAG` and calls `/api/info` to confirm the running version,
+failing if either disagrees. A pipeline that goes green without checking is a
+pipeline that lies.
 
 ```groovy
-pipeline {
-    agent any
-    parameters {
-        string(name: 'DOCKERHUB_USER', defaultValue: 'sanchari8')
-        string(name: 'APP_NAME',      defaultValue: 'drydock')
-        string(name: 'NAMESPACE',     defaultValue: 'drydock')
-    }
-    environment {
-        IMAGE     = "${params.DOCKERHUB_USER}/${params.APP_NAME}"
-        TAG       = "${env.BUILD_NUMBER}"
-        NAMESPACE = "${params.NAMESPACE}"
-    }
-    stages {
-        stage('Checkout')          { steps { sh 'ls -la' } }
-        stage('Test')              { steps { sh 'python3 -m venv .venv && . .venv/bin/activate && pip install -q -r requirements-dev.txt && pytest -q' } }
-        stage('Build Docker Image'){ steps { sh 'docker build --build-arg APP_VERSION=$TAG -t $IMAGE:$TAG -t $IMAGE:latest .' } }
-        stage('Push to Docker Hub'){ /* withCredentials dockerhub-creds, then push both tags */ }
-        stage('Terraform Init & Apply') { steps { dir('terraform') { sh 'terraform apply -auto-approve -var="namespace=$NAMESPACE"' } } }
-        stage('Ansible Deploy')    { steps { sh "ansible-playbook ansible/deploy.yml -e image=$IMAGE -e image_tag=$TAG -e namespace=$NAMESPACE" } }
-        stage('Verify Deployment') { steps { sh 'kubectl rollout status deployment/$APP_NAME -n $NAMESPACE' } }
+stage('Quality Gates') {
+    failFast true
+    parallel {
+        stage('Lint Python')            { steps { sh '. .venv/bin/activate && flake8 app.py tests' } }
+        stage('Validate Manifests')     { steps { sh 'kubeconform -strict -ignore-missing-schemas k8s/' } }
+        stage('Unit Tests')             { steps { sh '. .venv/bin/activate && python -m pytest --junitxml=build/reports/junit.xml' } }
+        stage('Secret Scan')            { steps { sh 'trivy fs --scanners secret --exit-code 1 .' } }
+        stage('Dependency Audit')       { steps { sh '. .venv/bin/activate && pip-audit -r requirements.txt' } }
     }
 }
 ```
 
-See `Jenkinsfile` for the full version, including the `post` block that dumps pod
-state when a stage fails.
+Reports are not just console output: `junit` publishes the test results in the
+build page, and the SBOM, coverage XML and image digest are archived as build
+artefacts. See `Jenkinsfile` for the full definition.
+
+---
+
+## 🌍 Environments
+
+One cluster, two namespaces, one image. Promotion is a variable, not a rebuild.
+
+| Environment | Namespace | Host | Deploy trigger |
+| --- | --- | --- | --- |
+| staging | `drydock-staging` | `staging.drydock.local:8081` | every green build |
+| production | `drydock-prod` | `drydock.local:8081` | manual approval |
+
+Both hostnames resolve to `127.0.0.1`, and Traefik routes on the `Host` header,
+so one load balancer port serves both:
+
+```bash
+grep -q staging.drydock.local /etc/hosts || \
+  echo "127.0.0.1 staging.drydock.local drydock.local" | sudo tee -a /etc/hosts
+```
+
+`make hosts` does the same thing. The page reports which environment it is, so a
+misrouted request is obvious rather than subtle.
 
 ---
 
@@ -385,10 +426,9 @@ state when a stage fails.
 
    ```bash
    cd ~/drydock
-   git init
+   git init -b main
    git add .
-   git commit -m "Initial CI/CD POC"
-   git branch -M main
+   git commit -m "feat: release rehearsal platform with gated deploys"
    git remote add origin https://github.com/<your-username>/drydock.git
    git push -u origin main
    ```
@@ -417,41 +457,59 @@ state when a stage fails.
 
 ## 🌐 Accessing the App
 
-Once the pipeline succeeds, open:
+After the pipeline succeeds, both environments are live:
 
 ```
-http://localhost:8081
+http://staging.drydock.local:8081     # deployed automatically
+http://drydock.local:8081             # promoted after approval
 ```
 
-You'll see your Flask app's response. Refresh a few times — you may hit different pods, proving the two replicas are load-balanced.
+The page shows the pod name, the image version (the build number) and the
+environment — so "which build is this, and where am I?" is answered by looking at
+it. Refresh a few times and you may hit different pods, which is the Service
+load-balancing across two replicas.
+
+Both hostnames need the `/etc/hosts` entry from the [Environments](#-environments)
+section, and Traefik routes on the `Host` header. Without the entry, `curl` sends
+`Host: 127.0.0.1` and neither ingress rule matches.
 
 **Useful commands:**
 
 ```bash
 # From WSL host
-kubectl get pods -n drydock
-kubectl logs -n drydock -l app=drydock
-kubectl describe pod -n drydock -l app=drydock
+kubectl get pods -n drydock-staging -o wide
+kubectl get pods -n drydock-prod -o wide
+kubectl logs -n drydock-staging -l app=drydock
+kubectl rollout history deployment/drydock -n drydock-prod
+
+# Which image is actually live?
+kubectl -n drydock-prod get deploy drydock -o jsonpath='{.spec.template.spec.containers[0].image}'
 
 # From inside Jenkins
-docker exec -it jenkins kubectl get all -n drydock
+docker exec -it jenkins kubectl get all -n drydock-staging
 ```
 
 ---
 
 ## ✅ Tests
 
-The pipeline runs these before it builds anything, and you can run the same
-command locally:
+The pipeline runs these before it builds anything, and every one of them has a
+local equivalent:
 
 ```bash
-docker run --rm -v "$PWD":/app -w /app python:3.12-slim \
-  sh -c "pip install -q -r requirements-dev.txt && pytest -q"
+make venv       # one venv with the CI toolchain
+make test       # pytest, 80% coverage gate
+make lint       # flake8, yamllint, hadolint
+make validate   # kubeconform against real API schemas
+make audit      # pip-audit on requirements.txt
+make scan       # build the image, Trivy gate, write an SBOM
 ```
 
-Eight tests cover the index page, the request counter, both probes, the JSON
-info endpoint and the uptime formatter. They are deliberately small: the point
-of the stage is that a broken commit never becomes a published image.
+Nine tests cover the index page, the request counter, both probes, the JSON info
+endpoint, the environment field and the uptime formatter — 100% of `app.py`. They
+are deliberately small: the point of the gate is that a broken commit never
+becomes a published image, and a test suite that takes 30 seconds will actually
+be run.
 
 `.github/workflows/tests.yml` runs the same suite on GitHub, so the repo is
 verifiable without Docker, Jenkins or k3d — useful for a reviewer who just
@@ -464,13 +522,16 @@ wants to see it green.
 Useful for iterating on the app without waiting on a pipeline:
 
 ```bash
-make test          # same pytest run as the pipeline
-make build         # docker build
+make cluster-up    # k3d cluster + /etc/hosts entries (once)
+make test          # the same pytest run as the pipeline
 make run           # serve on http://localhost:5000
-make cluster-up    # create the k3d cluster (once)
-make deploy        # terraform + ansible
-make url           # http://localhost:8081
+make deploy        # terraform + ansible into staging
+make deploy-prod   # the same release into production
+make url           # both environment URLs
+make destroy       # remove both namespaces
 ```
+
+`make` with no argument lists every target.
 
 ---
 
@@ -486,6 +547,10 @@ make url           # http://localhost:8081
 | Jenkins can't reach GitHub webhook | GitHub can't see `localhost:8080` | Use ngrok to expose Jenkins |
 | k3d cluster creation hangs | Known WSL2 + Docker Desktop issue | Recreate with `--api-port 127.0.0.1:6445` |
 | `kubeconform` fails in Test | A manifest does not match the API schema | Read the reported path — usually a misspelled probe field or a limit quoted as a string |
+| `pip-audit` fails the build | A runtime dependency has a known CVE | Bump the package in `requirements.txt`; the gate is meant to block |
+| `hadolint` flags the Dockerfile | Unpinned apt package, root user, or shell-form `CMD` | Fix the Dockerfile; `hadolint Dockerfile` locally shows the same rule |
+| Both environments serve the same app | Traefik matched the catch-all rule, not your host | Check `/etc/hosts` and `kubectl -n drydock-staging get ingress -o yaml` |
+| Pipeline waits forever after staging | The approval gate is open | Open the build in Jenkins and click **Promote** |
 | "cluster runs X, expected Y" in Verify | The Deployment was patched elsewhere, or the push stage did not run | Check the Push stage, then `kubectl -n drydock get deploy drydock -o jsonpath='{..image}'` |
 | A release failed but the app is still up | The automatic rollback worked | Expected. Fix forward; the previous revision is serving traffic |
 | "No previous revision existed" after a failed first deploy | The first release has nothing to roll back to | `kubectl -n drydock rollout history deploy/drydock`, fix the cause, redeploy |
@@ -506,6 +571,9 @@ By completing this project, you've practiced:
 - **Health-gated releases** — a rollout that never becomes ready rolls itself back instead of leaving the namespace degraded
 - **Deployment assertions** — proving the running artefact is the built artefact, rather than assuming the pipeline did what it said
 - **Manifest validation in CI** — `kubeconform` against real API schemas, before anything is pushed
+- **Parallel quality gates** — lint, tests, schema validation, secret scan and dependency audit run at once, and fail fast
+- **Supply-chain hygiene** — an immutable image tag, a vulnerability gate before publication, an SBOM and an image digest archived per build
+- **Gated promotion** — one image built once, deployed to staging automatically, and promoted to production by a human
 
 ---
 
@@ -517,7 +585,7 @@ Ideas to extend this POC:
 - [ ] **Terraform** to provision the entire k3d cluster, not just the namespace
 - [ ] **Multi-environment** — separate `dev`, `staging`, `prod` namespaces with promotion stages
 - [x] **Automated testing** — a pytest stage runs before the image is built
-- [ ] **Security scanning** — Trivy or Snyk for container image vulnerability checks
+- [x] **Security scanning** — Trivy gates the image, scans the tree for secrets, and emits an SBOM
 - [ ] **Slack notifications** — alert on build success/failure
 - [ ] **Remote state** — move Terraform state to S3 or a Kubernetes backend
 - [ ] **Build agents** — use Kubernetes pods as dynamic Jenkins agents

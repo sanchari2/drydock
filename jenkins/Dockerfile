@@ -10,6 +10,8 @@ ARG KUBECTL_VERSION=v1.30.4
 ARG TERRAFORM_VERSION=1.9.5
 ARG ANSIBLE_CORE_VERSION=2.17.6
 ARG KUBECONFORM_VERSION=v0.6.7
+ARG TRIVY_VERSION=0.76.2
+ARG HADOLINT_VERSION=v2.15.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -48,6 +50,20 @@ RUN curl -fsSL -o /tmp/kubeconform.tar.gz \
  && tar -xzf /tmp/kubeconform.tar.gz -C /usr/local/bin kubeconform \
  && rm /tmp/kubeconform.tar.gz \
  && kubeconform -v
+
+# Trivy scans the built image for fixable HIGH/CRITICAL CVEs, produces the SBOM,
+# and scans the source tree for committed secrets - one tool, three jobs.
+RUN curl -fsSL -o /tmp/trivy.tar.gz \
+      "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+ && tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy \
+ && rm /tmp/trivy.tar.gz \
+ && trivy --version
+
+# hadolint lints the Dockerfiles: unpinned packages, root users, shell-form CMD.
+RUN curl -fsSL -o /usr/local/bin/hadolint \
+      "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" \
+ && chmod 0755 /usr/local/bin/hadolint \
+ && hadolint --version
 
 # Ansible lives in its own venv: Debian's Python is externally managed, so
 # pip installs into the system interpreter need --break-system-packages, and

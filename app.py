@@ -16,6 +16,7 @@ from flask import Flask, jsonify, render_template_string
 APP_NAME = os.getenv("APP_NAME", "drydock")
 APP_VERSION = os.getenv("APP_VERSION", "dev")
 POD_NAME = os.getenv("POD_NAME") or socket.gethostname()
+ENVIRONMENT = os.getenv("ENVIRONMENT", "local")
 STARTED_AT = datetime.now(UTC)
 
 PAGE = """<!doctype html>
@@ -50,6 +51,7 @@ PAGE = """<!doctype html>
     <dl>
       <dt>Pod</dt><dd>{{ pod }}</dd>
       <dt>Version</dt><dd>{{ version }}</dd>
+      <dt>Environment</dt><dd>{{ environment }}</dd>
       <dt>Uptime</dt><dd>{{ uptime }}</dd>
       <dt>Requests</dt><dd>{{ requests }}</dd>
     </dl>
@@ -93,6 +95,7 @@ def create_app() -> Flask:
             version=APP_VERSION,
             uptime=_uptime(STARTED_AT),
             requests=counter["requests"],
+            environment=ENVIRONMENT,
             colour=_colour_for(POD_NAME),
             replicas=os.getenv("REPLICAS", "2"),
         )
@@ -113,6 +116,7 @@ def create_app() -> Flask:
             app=APP_NAME,
             version=APP_VERSION,
             pod=POD_NAME,
+            environment=ENVIRONMENT,
             started_at=STARTED_AT.isoformat(),
             uptime=_uptime(STARTED_AT),
             requests=counter["requests"],
