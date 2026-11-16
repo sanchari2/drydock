@@ -1,0 +1,25 @@
+# k3d ships Traefik as its ingress controller, and the cluster is created with
+# `--port 8081:80@loadbalancer`, so this rule is what makes the app reachable at
+# http://localhost:8081.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: drydock
+  labels:
+    app: drydock
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  ingressClassName: traefik
+  rules:
+    # No host on purpose: a catch-all rule matches whatever Host header the
+    # browser sends, which avoids "why does localhost:8081 404?" on day one.
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: drydock
+                port:
+                  number: 80

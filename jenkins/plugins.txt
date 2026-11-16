@@ -1,0 +1,10 @@
+# Installed at image build time by jenkins-plugin-cli.
+configuration-as-code
+credentials-binding
+docker-workflow
+git
+kubernetes-cli
+pipeline-stage-view
+timestamper
+workflow-aggregator
+ws-cleanup

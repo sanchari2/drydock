@@ -1,0 +1,6 @@
+---
+# Installed once into the Jenkins container:
+#   docker exec -it jenkins ansible-galaxy collection install -r /var/jenkins_home/ansible-requirements.yml
+collections:
+  - name: kubernetes.core
+    version: ">=3.0.0"

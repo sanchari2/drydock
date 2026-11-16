@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Terraform: state is local to whoever ran it, and can contain cluster details
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+crash.log
+*.tfvars
+override.tf
+override.tf.json
+
+# Ansible
+*.retry
+ansible/.cache/
+
+# Local secrets and env
+.env
+.env.*
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

@@ -1,14 +1,16 @@
-# 🚀 Full-Stack CI/CD Pipeline POC
+# ⚓ drydock
 
-A complete, hands-on proof-of-concept demonstrating a modern CI/CD pipeline built on **Jenkins, Terraform, Ansible, Docker, and Kubernetes (k3d)** — running entirely on Windows with WSL 2.
+**A self-hosted release rehearsal environment: GitHub → Jenkins → Docker Hub → k3d, with health-gated deploys and automatic rollback.**
 
-This project takes code from a GitHub push all the way to a running, publicly-accessible application, with every infrastructure and deployment step automated.
+drydock answers one question cheaply: *would this delivery path survive production?* It runs the whole path — test, build, validate, deploy, verify, roll back — against a disposable Kubernetes cluster on a laptop, so a broken Jenkinsfile, a wrong probe or a stale image tag is found before it reaches a cloud account or a shared staging environment.
+
+Built with **Jenkins, Terraform, Ansible, Docker and k3d**. Runs on Windows 11 with WSL 2 at zero cloud cost.
 
 ---
 
 ## 📖 Table of Contents
 
-- [Overview](#-overview)
+- [Why this exists](#-why-this-exists)
 - [Architecture](#-architecture)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
@@ -22,15 +24,30 @@ This project takes code from a GitHub push all the way to a running, publicly-ac
 - [The CI/CD Pipeline](#-the-cicd-pipeline)
 - [Running the Pipeline](#-running-the-pipeline)
 - [Accessing the App](#-accessing-the-app)
+- [Tests](#-tests)
+- [Running Locally (without Jenkins)](#-running-locally-without-jenkins)
 - [Troubleshooting](#-troubleshooting)
 - [What This Demonstrates](#-what-this-demonstrates)
 - [Future Enhancements](#-future-enhancements)
 
 ---
 
-## 🎯 Overview
+## 🎯 Why this exists
 
-This project is a **learning-focused POC** that wires together the core tools of a modern DevOps workflow. It answers the question: *"What does a real CI/CD pipeline look like from end to end?"*
+Teams usually discover their delivery path is broken at the worst possible moment: a release is cut, the new pods never become ready, and the previous version has already been replaced. The causes are mundane — a manifest typo, a probe on the wrong path, a pipeline that pushed `:latest` and deployed something else, a rollback nobody scripted.
+
+Testing that path properly normally needs a cloud account, a shared staging cluster and a change window. drydock makes the path itself testable: one command brings up a production-shaped cluster, and the pipeline runs the same steps it would run anywhere.
+
+| The problem | What drydock does about it |
+| --- | --- |
+| "Does my Jenkinsfile actually work?" | The whole pipeline runs locally, end to end, in a couple of minutes |
+| "Did the deploy put the *right* image live?" | The pipeline asserts the cluster's image equals `$IMAGE:$TAG` **and** that `/api/info` reports the same build number |
+| "A bad release took the app down" | Ansible rolls back to the previous revision automatically, then fails the build saying so |
+| "A manifest typo reached the cluster" | `kubeconform` validates every manifest against real API schemas before an image is built |
+| "Staging is expensive and contended" | k3d on a laptop: no cloud spend, no queue for an environment |
+| "Onboarding takes a week" | `make cluster-up && make deploy` gives a new engineer a running stack with probes, limits and ingress |
+
+It is not a production platform — one node, no TLS, no secret manager, no HA control plane. It is the rehearsal room next to one.
 
 **The flow:**
 
@@ -39,13 +56,15 @@ Developer pushes code to GitHub
           ↓
 Jenkins detects the change (webhook)
           ↓
+pytest and kubeconform run in a venv (fails fast, before any image exists)
+          ↓
+Docker image built and tagged with the build number
+          ↓
+Image pushed to Docker Hub
+          ↓
 Terraform creates the target namespace
           ↓
-Ansible deploys the Kubernetes manifests
-          ↓
-Jenkins builds a Docker image
-          ↓
-Jenkins pushes the image to Docker Hub
+Ansible applies the manifests and pins the Deployment to that build tag
           ↓
 App runs on a k3d Kubernetes cluster
           ↓
@@ -109,19 +128,32 @@ Every step runs locally — no cloud costs, no external dependencies beyond Dock
 ## 📁 Project Structure
 
 ```
-devops_project_1/
-├── app.py                      # Flask application
-├── requirements.txt            # Python dependencies
-├── Dockerfile                  # Container build instructions
-├── Jenkinsfile                 # Pipeline definition
-├── k8s/                        # Kubernetes manifests
-│   ├── deployment.yaml
-│   ├── service.yaml
-│   └── ingress.yaml
-├── terraform/                  # Terraform configuration
-│   └── main.tf                 # Creates the cicd-poc namespace
-├── ansible/                    # Ansible automation
-│   └── deploy.yml              # Deploys manifests via kubernetes.core
+drydock/
+├── app.py                      # Flask app: pod name, version, health endpoints
+├── requirements.txt            # Runtime dependencies (Flask, gunicorn)
+├── requirements-dev.txt        # pytest, used by the pipeline's test stage
+├── Dockerfile                  # Multi-stage, non-root, gunicorn on :5000
+├── Jenkinsfile                 # Seven-stage pipeline definition
+├── Makefile                    # Local shortcuts: test, build, run, cluster-up
+├── k8s/
+│   ├── deployment.yaml         # 2 replicas, probes, limits, read-only root FS
+│   ├── service.yaml            # ClusterIP 80 -> 5000
+│   └── ingress.yaml            # Traefik, exposed on localhost:8081
+├── terraform/
+│   ├── main.tf                 # Creates the namespace (kubeconfig path expanded)
+│   ├── variables.tf
+│   └── outputs.tf
+├── ansible/
+│   ├── deploy.yml              # Applies manifests, pins the build's image tag
+│   └── requirements.yml        # kubernetes.core collection
+├── jenkins/
+│   ├── Dockerfile              # Jenkins + docker CLI, kubectl, terraform, ansible
+│   └── plugins.txt             # Plugins installed at image build time
+├── tests/
+│   └── test_app.py             # pytest suite run by the pipeline
+├── .gitignore
+├── .dockerignore
+├── LICENSE
 └── README.md                   # You are here
 ```
 
@@ -181,46 +213,10 @@ docker ps
 
 Jenkins needs Docker CLI, kubectl, Terraform, and Ansible inside its container. We build a custom image.
 
-Create `~/jenkins-docker/Dockerfile`:
-
-```dockerfile
-FROM jenkins/jenkins:lts
-
-USER root
-
-# Install Docker CLI
-RUN apt-get update && \
-    apt-get install -y ca-certificates curl gnupg lsb-release unzip python3-pip && \
-    mkdir -p /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list && \
-    apt-get update && \
-    apt-get install -y docker-ce-cli
-
-# Install kubectl
-RUN curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && \
-    install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl && \
-    rm kubectl
-
-# Install Terraform
-RUN curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" > /etc/apt/sources.list.d/hashicorp.list && \
-    apt-get update && \
-    apt-get install -y terraform
-
-# Install Ansible + Kubernetes Python library
-RUN pip3 install --break-system-packages ansible kubernetes PyYAML jsonpatch
-
-# Allow jenkins user to use Docker
-RUN groupadd -f docker && usermod -aG docker jenkins
-
-USER jenkins
-```
-
-Build and run:
+The image is in the repo at `jenkins/Dockerfile` — pinned kubectl, Terraform and Ansible versions, plus `jenkins/plugins.txt` so the plugin set is reproducible instead of clicked through by hand. Build and run:
 
 ```bash
-cd ~/jenkins-docker
+cd ~/drydock/jenkins
 docker build -t jenkins-docker .
 
 docker network create jenkins
@@ -240,7 +236,7 @@ Get the initial admin password:
 docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
 ```
 
-Visit `http://localhost:8080`, unlock Jenkins, install **suggested plugins**, and create an admin user.
+Visit `http://localhost:8080`, unlock Jenkins with that password, and create an admin user. The plugins from `jenkins/plugins.txt` are already installed — skip the "Install suggested plugins" step.
 
 **Install the Ansible Kubernetes collection:**
 
@@ -248,11 +244,7 @@ Visit `http://localhost:8080`, unlock Jenkins, install **suggested plugins**, an
 docker exec -it jenkins ansible-galaxy collection install kubernetes.core
 ```
 
-**Install additional Jenkins plugins:**
-- Git plugin (usually pre-installed)
-- Docker Pipeline
-- Kubernetes CLI
-- Credentials Binding
+**Jenkins plugins:** already installed from `jenkins/plugins.txt` (Git, Docker Pipeline, Kubernetes CLI, Credentials Binding, Pipeline Stage View). To add one, append it to that file and rebuild the image — don't install plugins through the UI, or the image stops being reproducible.
 
 ### 4. Kubernetes Cluster (k3d)
 
@@ -329,51 +321,53 @@ docker exec -it jenkins kubectl get nodes
 
 ## 🔄 The CI/CD Pipeline
 
-The `Jenkinsfile` defines six stages:
+The `Jenkinsfile` defines seven stages:
 
 | Stage | What It Does |
 |-------|--------------|
 | **Checkout** | Jenkins pulls the latest code from GitHub |
-| **Build Docker Image** | Builds `sanchari8/cicd-poc:<build-number>` and `:latest` |
+| **Test** | Creates a venv in the workspace, runs `pytest`, then validates every manifest with `kubeconform` — a failure here stops the build before an image exists |
+| **Build Docker Image** | Builds `sanchari8/drydock:<build-number>` and `:latest` |
 | **Push to Docker Hub** | Authenticates with stored credentials and pushes both tags |
-| **Terraform Init & Apply** | Creates the `cicd-poc` Kubernetes namespace |
-| **Ansible Deploy** | Applies Kubernetes manifests via the `kubernetes.core` collection |
-| **Verify Deployment** | Lists pods, services, and ingress to confirm success |
+| **Terraform Init & Apply** | Creates the `drydock` namespace |
+| **Ansible Deploy** | Applies the manifests, pins the Deployment to this build's tag, waits for health, and **rolls back automatically** if it never becomes ready |
+| **Verify Deployment** | Asserts the cluster's image is this build's tag and that `/api/info` serves the same version, then dumps pods, service and ingress |
+
+Two design decisions carry most of the practical value here. First, the manifests
+say `:latest`, but Ansible patches the Deployment to `:<build-number>` immediately
+after applying them — so the cluster runs the image this build produced, and the
+page reports which one it is. Second, the last stage does not trust that: it
+compares the live image string against `$IMAGE:$TAG` and calls `/api/info` to
+confirm the running version, failing the build if either disagrees. A pipeline
+that goes green without checking is a pipeline that lies.
 
 ```groovy
 pipeline {
     agent any
+    parameters {
+        string(name: 'DOCKERHUB_USER', defaultValue: 'sanchari8')
+        string(name: 'APP_NAME',      defaultValue: 'drydock')
+        string(name: 'NAMESPACE',     defaultValue: 'drydock')
+    }
     environment {
-        DOCKERHUB_USER = 'sanchari8'
-        APP_NAME       = 'cicd-poc'
-        IMAGE          = "${DOCKERHUB_USER}/${APP_NAME}"
-        TAG            = "${BUILD_NUMBER}"
-        NAMESPACE      = 'cicd-poc'
+        IMAGE     = "${params.DOCKERHUB_USER}/${params.APP_NAME}"
+        TAG       = "${env.BUILD_NUMBER}"
+        NAMESPACE = "${params.NAMESPACE}"
     }
     stages {
-        stage('Checkout')              { steps { sh 'ls -la' } }
-        stage('Build Docker Image')    { steps { sh 'docker build -t $IMAGE:$TAG -t $IMAGE:latest .' } }
-        stage('Push to Docker Hub')    {
-            steps {
-                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds',
-                    usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
-                    sh 'echo $DOCKER_PASS | docker login -u $DOCKER_USER --password-stdin'
-                    sh 'docker push $IMAGE:$TAG && docker push $IMAGE:latest'
-                }
-            }
-        }
-        stage('Terraform')             {
-            steps { dir('terraform') { sh 'terraform init && terraform apply -auto-approve' } }
-        }
-        stage('Ansible Deploy')        { steps { sh 'ansible-playbook ansible/deploy.yml' } }
-        stage('Verify Deployment')     { steps { sh 'kubectl get pods,svc,ingress -n $NAMESPACE' } }
-    }
-    post {
-        success { echo "✅ Live at http://localhost:8081" }
-        failure { echo "❌ Check logs above." }
+        stage('Checkout')          { steps { sh 'ls -la' } }
+        stage('Test')              { steps { sh 'python3 -m venv .venv && . .venv/bin/activate && pip install -q -r requirements-dev.txt && pytest -q' } }
+        stage('Build Docker Image'){ steps { sh 'docker build --build-arg APP_VERSION=$TAG -t $IMAGE:$TAG -t $IMAGE:latest .' } }
+        stage('Push to Docker Hub'){ /* withCredentials dockerhub-creds, then push both tags */ }
+        stage('Terraform Init & Apply') { steps { dir('terraform') { sh 'terraform apply -auto-approve -var="namespace=$NAMESPACE"' } } }
+        stage('Ansible Deploy')    { steps { sh "ansible-playbook ansible/deploy.yml -e image=$IMAGE -e image_tag=$TAG -e namespace=$NAMESPACE" } }
+        stage('Verify Deployment') { steps { sh 'kubectl rollout status deployment/$APP_NAME -n $NAMESPACE' } }
     }
 }
 ```
+
+See `Jenkinsfile` for the full version, including the `post` block that dumps pod
+state when a stage fails.
 
 ---
 
@@ -381,7 +375,7 @@ pipeline {
 
 ### First-time setup
 
-1. **Create the Docker Hub repo** — `sanchari8/cicd-poc` (empty is fine).
+1. **Create the Docker Hub repo** — `sanchari8/drydock` (empty is fine).
 2. **Add Jenkins credentials** — `Manage Jenkins` → `Credentials` → `System` → `Global` → `Add Credentials`:
    - Kind: **Username with password**
    - Username: your Docker Hub username
@@ -390,17 +384,17 @@ pipeline {
 3. **Push your code** to GitHub:
 
    ```bash
-   cd ~/devops_project_1
+   cd ~/drydock
    git init
    git add .
    git commit -m "Initial CI/CD POC"
    git branch -M main
-   git remote add origin https://github.com/<your-username>/devops_project_1.git
+   git remote add origin https://github.com/<your-username>/drydock.git
    git push -u origin main
    ```
 
 4. **Create the Jenkins job**:
-   - `New Item` → `cicd-poc` → **Pipeline**
+   - `New Item` → `drydock` → **Pipeline**
    - Pipeline script from SCM → Git
    - Repo URL: your GitHub URL
    - Branch: `*/main`
@@ -435,12 +429,47 @@ You'll see your Flask app's response. Refresh a few times — you may hit differ
 
 ```bash
 # From WSL host
-kubectl get pods -n cicd-poc
-kubectl logs -n cicd-poc -l app=cicd-poc
-kubectl describe pod -n cicd-poc -l app=cicd-poc
+kubectl get pods -n drydock
+kubectl logs -n drydock -l app=drydock
+kubectl describe pod -n drydock -l app=drydock
 
 # From inside Jenkins
-docker exec -it jenkins kubectl get all -n cicd-poc
+docker exec -it jenkins kubectl get all -n drydock
+```
+
+---
+
+## ✅ Tests
+
+The pipeline runs these before it builds anything, and you can run the same
+command locally:
+
+```bash
+docker run --rm -v "$PWD":/app -w /app python:3.12-slim \
+  sh -c "pip install -q -r requirements-dev.txt && pytest -q"
+```
+
+Eight tests cover the index page, the request counter, both probes, the JSON
+info endpoint and the uptime formatter. They are deliberately small: the point
+of the stage is that a broken commit never becomes a published image.
+
+`.github/workflows/tests.yml` runs the same suite on GitHub, so the repo is
+verifiable without Docker, Jenkins or k3d — useful for a reviewer who just
+wants to see it green.
+
+---
+
+## 🖥 Running Locally (without Jenkins)
+
+Useful for iterating on the app without waiting on a pipeline:
+
+```bash
+make test          # same pytest run as the pipeline
+make build         # docker build
+make run           # serve on http://localhost:5000
+make cluster-up    # create the k3d cluster (once)
+make deploy        # terraform + ansible
+make url           # http://localhost:8081
 ```
 
 ---
@@ -456,6 +485,10 @@ docker exec -it jenkins kubectl get all -n cicd-poc
 | `k8s/ does not exist` | Manifests missing from repo | Create `k8s/` folder with the three YAML files |
 | Jenkins can't reach GitHub webhook | GitHub can't see `localhost:8080` | Use ngrok to expose Jenkins |
 | k3d cluster creation hangs | Known WSL2 + Docker Desktop issue | Recreate with `--api-port 127.0.0.1:6445` |
+| `kubeconform` fails in Test | A manifest does not match the API schema | Read the reported path — usually a misspelled probe field or a limit quoted as a string |
+| "cluster runs X, expected Y" in Verify | The Deployment was patched elsewhere, or the push stage did not run | Check the Push stage, then `kubectl -n drydock get deploy drydock -o jsonpath='{..image}'` |
+| A release failed but the app is still up | The automatic rollback worked | Expected. Fix forward; the previous revision is serving traffic |
+| "No previous revision existed" after a failed first deploy | The first release has nothing to roll back to | `kubectl -n drydock rollout history deploy/drydock`, fix the cause, redeploy |
 
 ---
 
@@ -470,6 +503,9 @@ By completing this project, you've practiced:
 - **Configuration management** with Ansible's `kubernetes.core` collection
 - **Full CI/CD orchestration** — GitHub → Jenkins → Docker Hub → Kubernetes
 - **Debugging real issues** — permission failures, DNS resolution, certificate SANs, and container networking quirks
+- **Health-gated releases** — a rollout that never becomes ready rolls itself back instead of leaving the namespace degraded
+- **Deployment assertions** — proving the running artefact is the built artefact, rather than assuming the pipeline did what it said
+- **Manifest validation in CI** — `kubeconform` against real API schemas, before anything is pushed
 
 ---
 
@@ -480,7 +516,7 @@ Ideas to extend this POC:
 - [ ] **ArgoCD** for GitOps-style deployment (replacing direct Ansible apply)
 - [ ] **Terraform** to provision the entire k3d cluster, not just the namespace
 - [ ] **Multi-environment** — separate `dev`, `staging`, `prod` namespaces with promotion stages
-- [ ] **Automated testing** — add a pytest stage between build and deploy
+- [x] **Automated testing** — a pytest stage runs before the image is built
 - [ ] **Security scanning** — Trivy or Snyk for container image vulnerability checks
 - [ ] **Slack notifications** — alert on build success/failure
 - [ ] **Remote state** — move Terraform state to S3 or a Kubernetes backend

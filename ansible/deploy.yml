@@ -1,0 +1,140 @@
+---
+# Releases the manifests, pins the Deployment to the image this build produced,
+# and rolls back automatically if the new version never becomes healthy.
+#
+# The rollback is the point: a release that fails health checks should leave the
+# previous version serving traffic, not leave the namespace degraded while
+# somebody reads logs.
+#
+# Overridden by the Jenkinsfile:
+#   ansible-playbook ansible/deploy.yml -e image=$IMAGE -e image_tag=$TAG -e namespace=$NAMESPACE
+- name: Release the app into Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    namespace: drydock
+    app_name: drydock
+    image: sanchari8/drydock
+    image_tag: latest
+    kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/config"
+    manifest_dir: "{{ playbook_dir }}/../k8s"
+
+  tasks:
+    - name: Ensure the namespace exists
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ namespace }}"
+
+    - name: Apply the Service and Ingress
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        namespace: "{{ namespace }}"
+        src: "{{ manifest_dir }}/{{ item }}"
+      loop:
+        - service.yaml
+        - ingress.yaml
+
+    - name: Apply the Deployment
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        namespace: "{{ namespace }}"
+        src: "{{ manifest_dir }}/deployment.yaml"
+
+    # Everything that can fail happens inside the block, so a bad image is
+    # handled here rather than left half-applied for a human to notice.
+    - name: Release the new version
+      block:
+        - name: Pin the Deployment to the image this build produced
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig }}"
+            state: patched
+            api_version: apps/v1
+            kind: Deployment
+            namespace: "{{ namespace }}"
+            name: "{{ app_name }}"
+            definition:
+              spec:
+                template:
+                  spec:
+                    containers:
+                      - name: "{{ app_name }}"
+                        image: "{{ image }}:{{ image_tag }}"
+                        env:
+                          - name: APP_VERSION
+                            value: "{{ image_tag }}"
+
+        - name: Wait for the rollout to become ready
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig }}"
+            api_version: apps/v1
+            kind: Deployment
+            namespace: "{{ namespace }}"
+            name: "{{ app_name }}"
+          register: deployment
+          until:
+            - deployment.resources | length > 0
+            - (deployment.resources[0].status.readyReplicas | default(0))
+              == (deployment.resources[0].spec.replicas | default(1))
+          retries: 24
+          delay: 5
+
+        - name: Confirm the cluster is running the image this build produced
+          ansible.builtin.command:
+            cmd: >-
+              kubectl -n {{ namespace }} get deployment {{ app_name }}
+              -o jsonpath={.spec.template.spec.containers[0].image}
+          register: live_image
+          changed_when: false
+          failed_when: live_image.stdout | trim != image + ':' + image_tag
+
+      rescue:
+        - name: Roll back to the previous revision
+          ansible.builtin.command:
+            cmd: kubectl rollout undo deployment/{{ app_name }} -n {{ namespace }}
+          register: rollback
+          changed_when: rollback.rc == 0
+          # a first-ever deploy has no previous revision; report, don't crash
+          failed_when: false
+
+        - name: Wait for the rollback to settle
+          ansible.builtin.command:
+            cmd: >-
+              kubectl rollout status deployment/{{ app_name }}
+              -n {{ namespace }} --timeout=120s
+          when: rollback.rc == 0
+          changed_when: false
+          failed_when: false
+
+        - name: Fail the play so the pipeline reports what happened
+          ansible.builtin.fail:
+            msg: >-
+              {{ image }}:{{ image_tag }} never became healthy.
+              {{ 'Rolled back to the previous revision; the earlier version is serving traffic again.'
+                 if rollback.rc == 0
+                 else 'No previous revision existed, so nothing could be rolled back - the namespace needs a human.' }}
+
+    - name: Collect the pods that are now running
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        kind: Pod
+        namespace: "{{ namespace }}"
+        label_selectors:
+          - "app={{ app_name }}"
+      register: pods
+
+    - name: Report what was released
+      ansible.builtin.debug:
+        msg:
+          - "Namespace : {{ namespace }}"
+          - "Image     : {{ image }}:{{ image_tag }}"
+          - "Pods      : {{ pods.resources | map(attribute='metadata.name') | list }}"
+          - "URL       : http://localhost:8081"

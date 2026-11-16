@@ -1,0 +1,42 @@
+name: tests
+
+# Jenkins is the pipeline that ships the app. This workflow exists so the repo is
+# verifiable from GitHub alone — a reviewer, or you on a machine without Docker
+# and k3d, can see the tests pass without standing up the whole stack.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install
+        run: pip install -r requirements-dev.txt
+
+      - name: Test
+        run: python -m pytest -q
+
+      - name: Check the manifests parse
+        run: |
+          pip install --quiet pyyaml
+          python - <<'PY'
+          import pathlib, yaml
+          for path in sorted(pathlib.Path("k8s").glob("*.yaml")):
+              docs = [d for d in yaml.safe_load_all(path.read_text()) if d]
+              assert docs, f"{path} is empty"
+              print(f"{path}: {[d.get('kind') for d in docs]}")
+          PY
